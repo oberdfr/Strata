@@ -1085,7 +1085,11 @@ def main() -> int:
         for x in gpus():
             say(f"         {x['index']}: {x['name']}, {x['vram_gb']:.0f} GB")
     if int(gpu["arch"]) < 80:
-        fail("this GPU is older than the RTX 30 series (compute capability 8.0 is required)")
+        # Cards older than the RTX 30 series have no tf32 tensor cores, so exactly one kernel is out of
+        # reach (the native QSA scorer); the engine is compiled without it and runs, slower.
+        warn(f"this GPU is older than the RTX 30 series (compute capability {gpu['arch'][:-1]}.{gpu['arch'][-1]}): "
+             "the engine is compiled for it without the native QSA scorer fast path. It will run, but an "
+             "RTX 30 / 40 / 50 card is much faster")
     if driver_major(gpu) < MIN_DRIVER:
         fail(f"the NVIDIA driver is too old ({gpu['driver']}; {MIN_DRIVER} or newer is needed)",
              "update it with the NVIDIA App or from https://www.nvidia.com/drivers, restart, and run this again")

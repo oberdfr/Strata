@@ -315,13 +315,45 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    // `gr_down_multi_kernel` stages TILE floats per token in dynamic shared memory, and one launch asks for all
+    // T tokens at once: 80 KiB at kFusedGrMaxT.  That fits the 99-227 KiB opt-in of sm_80 and newer, but NOT
+    // Turing's 64 KiB (sm_75, the RTX 20 series), where cudaFuncSetAttribute fails and every launch of more
+    // than 6 tokens is rejected - and since that return value was never checked, the only symptom was the NEXT
+    // call's cudaGetLastError().  The tokens are independent (each carries its own arguments, its own D-float
+    // row of xn and its own outputs, and the reduction is per block), so where the card has less room the launch
+    // is split into ceil(T / per_launch) pieces: the same kernel, the same arithmetic, only the launch shape
+    // changes.  On sm_80+ the device's limit leaves per_launch at kFusedGrMaxT - one launch, as before.
+    static int per_launch = 0;
+    if (per_launch == 0) {
+        int dev = 0, optin = 48 * 1024;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        per_launch = optin / (int) (TILE * sizeof(float));
+        per_launch = per_launch < kFusedGrMaxT ? per_launch : kFusedGrMaxT;
+        if (per_launch < 1) per_launch = 1;
+        std::fprintf(stderr, "fused_gr_read_multi: %d token(s) per gr_down launch (device opt-in shared memory "
+                             "%d B, %d B per token, kFusedGrMaxT %d)\n",
+                     per_launch, optin, (int) (TILE * sizeof(float)), kFusedGrMaxT);
+    }
+    const int smem_per_token = (int) (TILE * sizeof(float));
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(gr_down_multi_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int) (kFusedGrMaxT * TILE * sizeof(float)));
+        const cudaError_t ae = cudaFuncSetAttribute(gr_down_multi_kernel,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   per_launch * smem_per_token);
+        if (ae != cudaSuccess)
+            std::fprintf(stderr, "fused_gr_read_multi: cudaFuncSetAttribute(%d B): %s\n",
+                         per_launch * smem_per_token, cudaGetErrorString(ae));
         attr = true;
     }
-    gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) n_tok * TILE * sizeof(float), st>>>(m);
+    for (int t0 = 0; t0 < n_tok; t0 += per_launch) {
+        const int cnt = n_tok - t0 < per_launch ? n_tok - t0 : per_launch;
+        GrMulti c{};
+        for (int k = 0; k < cnt; ++k) c.a[k] = a[t0 + k];
+        c.xn = xn_scratch + (size_t) t0 * D;
+        c.T = cnt;
+        gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) cnt * smem_per_token, st>>>(c);
+    }
     gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

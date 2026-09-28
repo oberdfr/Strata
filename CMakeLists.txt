@@ -49,19 +49,28 @@ if(STRATA_ENABLE_CUDA)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
   endif()
+  set(_strata_min_arch 999)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
-    # Plan v0.3 P6: developed and measured on sm_120 (RTX 50); the kernels need sm_80 or newer (tf32 mma in
-    # the attention scorer, bf16 math), so RTX 30 (86) and RTX 40 (89) build too.  Older cards are refused.
+    # Plan v0.3 P6: developed and measured on sm_120 (RTX 50); the measured targets need sm_80 or newer
+    # (tf32 mma in the attention scorer, bf16 math), so RTX 30 (86) and RTX 40 (89) build too.
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
-    if(_base LESS 80)
-      message(FATAL_ERROR
-        "Strata needs an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 / 40 / 50 series), but "
-        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
+    if(_base LESS _strata_min_arch)
+      set(_strata_min_arch ${_base})
     endif()
   endforeach()
+  if(_strata_min_arch LESS 80)
+    # Turing and older have no tf32 tensor cores, so exactly one kernel is out of reach: the native QSA
+    # scorer's tf32 mma.  Nothing calls it (the engine scores through cuBLAS / the llama.cpp path instead),
+    # so it is left out of the build rather than failing it.  Every other kernel is plain f32 FMA and
+    # bf16-by-bit-twiddling, which sm_75 has had since Volta.  The engine builds; it is just slower.
+    message(STATUS "Strata: compute capability ${_strata_min_arch} is older than 8.0 (no tf32 mma): the "
+                   "native QSA scorer is left out of the build and the model runs slower than on an "
+                   "RTX 30 / 40 / 50.")
+    set_source_files_properties(src/kernels/cuda/native_qsa_score.cu PROPERTIES HEADER_FILE_ONLY TRUE)
+  endif()
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 
