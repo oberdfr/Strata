@@ -1007,6 +1007,10 @@ def main() -> int:
     ap.add_argument("--kv", choices=["int8", "q4_0"],
                     help="KV cache precision above 8K context: int8 (default) or q4_0 (half the memory, a little less "
                          "precise)")
+    ap.add_argument("--kv-resident", type=int, metavar="POSITIONS",
+                    help="KV streaming: keep only this many positions per layer in VRAM and the rest of the "
+                         "context's KV cache in RAM, so a long context fits on a small card (from 64K up; "
+                         "without it the whole KV cache has to fit in VRAM)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (yes = the encoder on the GPU)")
     ap.add_argument("--experimental-speed-projection", metavar="on|off|GGUF",
@@ -1317,6 +1321,11 @@ def main() -> int:
     # the RAM copy must be pinned, and under WSL the NVIDIA driver pins only about 1 GB in all
     if is_wsl() and ctx >= 65536:
         ok("WSL: KV streaming off (the driver pins only about 1 GB of RAM); the KV cache stays in VRAM")
+    elif a.kv_resident and ctx >= 65536:
+        args += ["--kv-resident", str(a.kv_resident)]
+        in_vram = a.kv_resident * 13 * (576 if kv == "q4_0" else 1056) / 1e9
+        ok(f"KV streaming on: {a.kv_resident} positions per layer in VRAM ({in_vram:.2f} GB), the rest of the "
+           f"context in RAM ({kv_ram_gb - in_vram:.1f} GB)")
     elif ctx >= 65536 and ram >= MODELS[model]["ram_gb"] + kv_ram_gb + 1:
         args += ["--kv-resident", "32768"]
         ok(f"KV streaming on: the context's KV cache lives in RAM ({kv_ram_gb:.1f} GB), more experts fit in VRAM")
