@@ -662,17 +662,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        int pre_tail = -1;
+        if (prefix_cache && !has_new_img_tokens && n >= 18) {
+            int pt = n;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
+            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
+        }
+        const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);
         while (o < n) {
             int T = std::min(ppc, n - o);
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+            if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+            if (pp_main_end - o > ppc) {
+                const int to4k = 4096 - (o % 4096);
+                if (to4k < T) T = to4k;
+            }
+            if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);
             e.forward(ids.data() + o, T);
             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -701,8 +712,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            NcxSampleCfg scfg{temp, top_p, min_p, top_k, &rng};
+            return g_ncx_gpu_sampler.sample_row(e, 0, scfg);
         };
         int next = pick();
         int gen_cnt = 0;
@@ -712,7 +723,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        if (g_serve_spec) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
@@ -747,7 +758,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (stop_req()) { finish = "stopped"; break; }
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                NcxSampleCfg scfg{temp, top_p, min_p, top_k, &rng};
+                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, temp > 0.f ? &scfg : nullptr);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
