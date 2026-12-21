@@ -1705,7 +1705,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 
     // ---------------- scratch ----------------
 #if !defined(STRATA_USE_HIP)
-    f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+    f16tc = Tmax > 8 && arch.sm == 70 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
 #endif
     {
         // Single aliased row-scratch allocation: eliminates ~50 separate cudaMalloc allocations + aliases GDP/DSA & shared/dense buffers.
@@ -1811,7 +1811,7 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16);
+    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16 || arch.sm >= 75);
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
@@ -1820,7 +1820,9 @@ void Engine::alloc_row_scratch(size_t T) {
 #else
     const bool skip_xs_ha = false;
 #endif
-    const bool aq_two_plane = (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
+    const bool aq_two_plane = pp_aliasing
+        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active)
+        : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
@@ -2711,8 +2713,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
-    const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
+    const bool stage_env_set = std::getenv("NCX_PP_STAGE") != nullptr;
+    int stage_n = stage_env_set ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+    size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(std::max(pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
@@ -2731,6 +2734,19 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+    // Grow dynamic staging slots up to 256 using spare borrowed pool headroom (cuts pf_pipe staging groups in half)
+    if (!stage_env_set && !small_vram && tier.slot_bytes > 0) {
+        const size_t budget_b = (size_t)(frac * (double)hot_span);
+        const size_t headroom = (size_t)64 << 20;
+        if (budget_b > row_need + headroom) {
+            const int max_s = (int)((budget_b - row_need - headroom) / tier.slot_bytes);
+            const int target_s = std::min(256, std::max(stage_n, max_s & ~15));
+            if (target_s > stage_n) {
+                stage_n = target_s;
+                extra = (size_t)stage_n * tier.slot_bytes;
+            }
+        }
+    }
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
@@ -3376,6 +3392,24 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // A filtered pool may have just one slot large enough for a miss. Multi-row
     // decode can then issue more groups than the 16 entries of the pinned ring.
     const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1);
+    static ncx::ExpDesc* h_tab_pf_pin = nullptr;
+    static int* h_pairs_pf_pin = nullptr;
+    static size_t h_pairs_pf_cap = 0;
+    static int pf_ring_i = 0;
+    const size_t need_p = (size_t)T * TOPK;
+    bool pf_pin = false;
+    if (!ring) {
+        if (!h_tab_pf_pin) {
+            if (cudaMallocHost(&h_tab_pf_pin, (size_t)4 * NEXP * sizeof(ncx::ExpDesc)) != cudaSuccess) { h_tab_pf_pin = nullptr; (void)cudaGetLastError(); }
+        }
+        if (h_tab_pf_pin && need_p > h_pairs_pf_cap) {
+            if (h_pairs_pf_pin) { cudaFreeHost(h_pairs_pf_pin); h_pairs_pf_pin = nullptr; h_pairs_pf_cap = 0; }
+            const size_t cap = std::max<size_t>(need_p, 81920u);
+            if (cudaMallocHost(&h_pairs_pf_pin, (size_t)4 * cap * sizeof(int)) == cudaSuccess) h_pairs_pf_cap = cap;
+            else (void)cudaGetLastError();
+        }
+        pf_pin = (h_tab_pf_pin != nullptr && h_pairs_pf_pin != nullptr && need_p <= h_pairs_pf_cap);
+    }
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -3385,20 +3419,25 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         ring_i = (ring_i + 1) & 15;
         tab = h_tab_ring + (size_t)ring_i * NEXP;
         pairs = h_pairs_ring + (size_t)ring_i * 128;
+        for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
+    } else if (pf_pin) {
+        pf_ring_i = (pf_ring_i + 1) & 3;
+        tab = h_tab_pf_pin + (size_t)pf_ring_i * NEXP;
+        pairs = h_pairs_pf_pin + (size_t)pf_ring_i * h_pairs_pf_cap;
+        std::memset(tab, 0, (size_t)NEXP * sizeof(ncx::ExpDesc));
     } else {
         tab_v.assign((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
-        pairs_v.reserve((size_t)T * TOPK);
+        pairs_v.reserve(need_p);
         tab = tab_v.data();
     }
-    if (ring) for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
     for (int e : experts) {
         const int g = base_g + e;
         ncx::ExpDesc d = h_tab_meta[(size_t)g];
         d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
         tab[(size_t)e] = d;
-        for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
+        for (int p : by_e[(size_t)e]) { if (ring || pf_pin) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
-    if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
+    if (!ring && !pf_pin) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
     ncx::set_expert_rows(T);
@@ -3606,26 +3645,29 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         CK(cudaEventRecord(ev_cp[h], stc));
         ++pf_gi;
     };
-#if !defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); pf_issue(); }
-#endif
-    // resident experts first: no copies
-    if (!resident.empty()) {
-        for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
-        if (pp.early) {}  // already running (early launch)
-        else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
-        else run_group(resident);
-    }
-#if defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
-#endif
-    // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
+    // CPU experts: in prefill hybrid mode, submit BEFORE resident GPU experts so 20 CPU threads overlap BOTH resident + pf_pipe!
     std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
     std::vector<int>& cpair = pp.cpair;
     cjobs.clear();
     cpair.clear();
-    if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+    auto submit_cpu_now = [&]() {
+        if (cpu_list.empty()) return;
+        if (T <= 32) {
+            for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        } else {
+            std::vector<uint8_t> tok_done((size_t)T, 0);
+            for (int e : cpu_list) {
+                for (int p : by_e[(size_t)e]) {
+                    const int t = p / TOPK;
+                    if (!tok_done[(size_t)t]) {
+                        tok_done[(size_t)t] = 1;
+                        const uint16_t* src = h_lat.data() + (size_t)t * LAT;
+                        float* dst = h_zf.data() + (size_t)t * LAT;
+                        for (int k = 0; k < LAT; ++k) dst[k] = bf2f_host(src[k]);
+                    }
+                }
+            }
+        }
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
@@ -3654,7 +3696,22 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.misses;
         }
         cpool->submit(cjobs.data(), (int)cjobs.size());
+    };
+#if !defined(STRATA_USE_HIP)
+    if (pf_pipe) { pf_issue(); pf_issue(); }
+#endif
+    if (use_cpu_pp) submit_cpu_now();
+    // resident experts first: no copies
+    if (!resident.empty()) {
+        for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
+        if (pp.early) {}  // already running (early launch)
+        else if (phase == 3 && pool_fuse && decode_like) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
+        else run_group(resident);
     }
+#if defined(STRATA_USE_HIP)
+    if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
+#endif
+    if (!use_cpu_pp) submit_cpu_now();
     if (phase == 3 && decode_like) {
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
@@ -4011,7 +4068,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    const int kv_fmt = (kv_type == NcKvType::BF16) ? 0 : (kv_type == NcKvType::Q8_0 ? 1 : 2);
+    if (!(mqa_wr && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), kv_fmt, st))) {
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
